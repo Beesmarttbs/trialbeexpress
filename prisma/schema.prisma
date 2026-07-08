@@ -1,0 +1,592 @@
+// Cargo ERP — Prisma schema
+// Comprehensive double-entry accounting + shipment + webhook + RBAC system
+// MySQL-backed
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// =========================================================
+// AUTH & USERS
+// =========================================================
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  customerCode String?  @unique // auto-generated: csXXXX for CUSTOMER role
+  phone        String?
+  role         String   @default("CUSTOMER") // SUPERADMIN | ADMIN_OPS | FINANCE | CUSTOMER
+  status       String   @default("ACTIVE")    // ACTIVE | SUSPENDED | INVITED
+  avatarUrl    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  lastLoginAt  DateTime?
+
+  auditLogs        AuditLog[]
+  shipmentsCreated Shipment[]    @relation("ShipmentCreatedBy")
+  journalPosted    JournalEntry[] @relation("JournalPostedBy")
+  journalCreated   JournalEntry[] @relation("JournalCreatedBy")
+  webhookEndpoints WebhookEndpoint[]
+  apiKeys          ApiKey[]
+  shipmentEvents   ShipmentEvent[]
+  customerOrders   CustomerOrder[]
+  quotations       Quotation[]
+  rejections       Rejection[]
+  costApprovals    Shipment[]     @relation("CostApprovedBy")
+  manifests        Manifest[]
+  invoices         Invoice[]
+}
+
+model Customer {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  phone        String?
+  customerCode String   @unique @default(cuid()) // auto-generated, will be formatted csXXXX
+  avatarUrl    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  lastLoginAt  DateTime?
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String   // e.g. "SHIPMENT.CREATE", "JOURNAL.POST", "USER.LOGIN"
+  entity    String?  // e.g. "Shipment"
+  entityId  String?
+  metadata  String?  // JSON string
+  ipAddress String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([entity, entityId])
+  @@index([createdAt])
+}
+
+// =========================================================
+// SHIPMENT & CARGO
+// =========================================================
+
+model Shipment {
+  id              String   @id @default(cuid())
+  awbNumber       String   @unique // Air Waybill / Resi
+  status          String   @default("CREATED") // CREATED | PICKED_UP | IN_TRANSIT | OUT_FOR_DELIVERY | DELIVERED | FAILED | CANCELLED
+  serviceType     String   @default("REGULAR") // REGULAR | EXPRESS | NEXT_DAY | FREIGHT
+  // Origin / Destination (multi-leg origin & destination stored in ShipmentLeg)
+  originCity      String
+  originAddress   String
+  destinationCity String
+  destinationAddress String
+  // Shipper / Consignee
+  shipperName     String
+  shipperPhone    String
+  shipperEmail    String?
+  consigneeName   String
+  consigneePhone  String
+  consigneeEmail  String?
+  // Cargo
+  weightKg        Float
+  lengthCm        Float?
+  widthCm         Float?
+  heightCm        Float?
+  volumetricWeightKg Float? // computed
+  cargoType       String   @default("GENERAL") // GENERAL | FRAGILE | PERISHABLE | DANGEROUS | HIGH_VALUE
+  specialHandling String?  // JSON: array of strings like ["REFRIGERATED", "FRAGILE"]
+  declaredValue   Float    @default(0)
+  // Charges
+  baseCharge      Float    @default(0)
+  surcharge       Float    @default(0)
+  tax             Float    @default(0)
+  totalCharge     Float    @default(0)
+  currency        String   @default("IDR")
+  paymentStatus   String   @default("UNPAID") // UNPAID | PAID | COD
+  notes           String?
+  // Lifecycle timestamps
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  pickedUpAt      DateTime?
+  deliveredAt     DateTime?
+  estimatedDelivery DateTime?
+  // Cost approval
+  costApproved    Boolean  @default(false)
+  costApprovedById String?
+  costApprovedBy  User?    @relation("CostApprovedBy", fields: [costApprovedById], references: [id])
+  costApprovedAt  DateTime?
+  costNotes       String?
+  // Relations
+  createdById     String
+  createdBy       User     @relation("ShipmentCreatedBy", fields: [createdById], references: [id])
+  events          ShipmentEvent[]
+  legs            ShipmentLeg[]
+  journalEntries  JournalEntry[]
+  customerOrder   CustomerOrder?
+  manifestItem    ManifestItem?
+  invoiceItems    InvoiceItem[]
+
+  @@index([status])
+  @@index([paymentStatus])
+  @@index([serviceType])
+  @@index([createdAt])
+  @@index([originCity])
+  @@index([destinationCity])
+  @@index([shipperName])
+  @@index([consigneeName])
+  @@index([shipperPhone])
+  @@index([consigneePhone])
+}
+
+model ShipmentEvent {
+  id          String   @id @default(cuid())
+  shipmentId  String
+  shipment    Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  status      String   // the new status triggered by this event
+  location    String?
+  description String?
+  createdByd  String?
+  createdBy   User?    @relation(fields: [createdByd], references: [id], onDelete: SetNull)
+  timestamp   DateTime @default(now())
+
+  @@index([shipmentId])
+  @@index([timestamp])
+}
+
+model ShipmentLeg {
+  id              String    @id @default(cuid())
+  shipmentId      String
+  shipment        Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  sequence        Int       // 1, 2, 3...
+  originCity      String
+  destinationCity String
+  carrier         String?
+  estimatedArrival DateTime?
+  actualArrival   DateTime?
+  status          String    @default("PENDING") // PENDING | IN_TRANSIT | ARRIVED | SKIPPED
+  notes           String?
+
+  @@index([shipmentId])
+}
+
+// =========================================================
+// ACCOUNTING — DOUBLE-ENTRY
+// =========================================================
+
+model Account {
+  id          String   @id @default(cuid())
+  code        String   @unique // e.g. 1000, 1100, 4000
+  name        String
+  type        String   // ASSET | LIABILITY | EQUITY | REVENUE | EXPENSE
+  subtype     String?  // e.g. CURRENT_ASSET, FIXED_ASSET, etc.
+  parentCode  String?
+  isActive    Boolean  @default(true)
+  isSystem    Boolean  @default(false) // system accounts cannot be deleted
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  journalLines JournalLine[]
+
+  @@index([type])
+  @@index([parentCode])
+}
+
+model FiscalPeriod {
+  id        String   @id @default(cuid())
+  name      String   @unique // e.g. "2025-01"
+  startDate DateTime
+  endDate   DateTime
+  status    String   @default("OPEN") // OPEN | CLOSED
+  closedAt  DateTime?
+  createdAt DateTime @default(now())
+
+  journalEntries JournalEntry[]
+}
+
+model JournalEntry {
+  id             String   @id @default(cuid())
+  entryNumber    String   @unique // e.g. JE-2025-0001
+  date           DateTime @default(now())
+  description    String
+  source         String   @default("MANUAL") // MANUAL | SHIPMENT | INVOICE | SYSTEM | CLOSING
+  sourceRef      String?  // e.g. Shipment AWB
+  fiscalPeriodId String?
+  fiscalPeriod   FiscalPeriod? @relation(fields: [fiscalPeriodId], references: [id])
+  status         String   @default("DRAFT") // DRAFT | POSTED | REVERSED
+  reversedById   String?  // self-reference for reversal
+  postedAt       DateTime?
+  postedById     String?
+  postedBy       User?    @relation("JournalPostedBy", fields: [postedById], references: [id], onDelete: SetNull)
+  createdById    String
+  createdBy      User     @relation("JournalCreatedBy", fields: [createdById], references: [id])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  lines          JournalLine[]
+  shipmentRef    String?  // link back to shipment for filtering
+  shipment       Shipment? @relation(fields: [shipmentRef], references: [awbNumber])
+
+  @@index([date])
+  @@index([status])
+  @@index([source])
+  @@index([fiscalPeriodId])
+  @@index([entryNumber])
+  @@index([description])
+  @@index([shipmentRef])
+}
+
+model JournalLine {
+  id             String   @id @default(cuid())
+  journalEntryId String
+  journalEntry   JournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  accountId      String
+  account        Account  @relation(fields: [accountId], references: [id])
+  debit          Float    @default(0)
+  credit         Float    @default(0)
+  description    String?
+
+  @@index([journalEntryId])
+  @@index([accountId])
+}
+
+// =========================================================
+// API GATEWAY
+// =========================================================
+
+model ApiKey {
+  id             String   @id @default(cuid())
+  name           String
+  keyPrefix      String   // first 8 chars visible
+  keyHash        String   @unique // bcrypt-style hash
+  scopes         String   // JSON array: ["shipments:read", "shipments:write", ...]
+  rateLimitPerMin Int     @default(60)
+  lastUsedAt     DateTime?
+  isActive       Boolean  @default(true)
+  createdById    String
+  createdBy      User     @relation(fields: [createdById], references: [id])
+  createdAt      DateTime @default(now())
+  usages         ApiKeyUsage[]
+
+  @@index([keyHash])
+}
+
+model ApiKeyUsage {
+  id        String   @id @default(cuid())
+  apiKeyId  String
+  apiKey    ApiKey   @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
+  endpoint  String
+  method    String
+  statusCode Int
+  timestamp DateTime @default(now())
+
+  @@index([apiKeyId, timestamp])
+}
+
+// =========================================================
+// WEBHOOK SYSTEM
+// =========================================================
+
+model WebhookEndpoint {
+  id          String   @id @default(cuid())
+  name        String
+  url         String
+  description String?
+  secret      String   // used to sign payloads (HMAC SHA256)
+  events      String   // JSON array of event names: ["shipment.created", "shipment.delivered", ...]
+  isActive    Boolean  @default(true)
+  createdById String
+  createdBy   User     @relation(fields: [createdById], references: [id])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  deliveries  WebhookDeliveryLog[]
+
+  @@index([isActive])
+}
+
+model WebhookDeliveryLog {
+  id            String   @id @default(cuid())
+  endpointId    String
+  endpoint      WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+  event         String
+  payload       String   // JSON
+  responseStatus Int?
+  responseBody  String?
+  attempt       Int      @default(1)
+  status        String   @default("PENDING") // PENDING | SUCCESS | FAILED | RETRYING
+  deliveredAt   DateTime?
+  nextRetryAt   DateTime?
+  createdAt     DateTime @default(now())
+
+  @@index([endpointId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// =========================================================
+// CUSTOMER ORDER & QUOTATION
+// =========================================================
+
+model CustomerOrder {
+  id              String   @id @default(cuid())
+  orderNumber     String   @unique
+  status          String   @default("PENDING") // PENDING | QUOTED | REJECTED | ACCEPTED | CANCELLED
+  customerName    String
+  customerPhone   String
+  customerEmail   String?
+  originCity      String
+  originAddress   String
+  destinationCity String
+  destinationAddress String
+  cargoType       String   @default("GENERAL")
+  weightKg        Float
+  lengthCm        Float?
+  widthCm         Float?
+  heightCm        Float?
+  declaredValue   Float    @default(0)
+  serviceType     String   @default("REGULAR") // REGULAR | EXPRESS | NEXT_DAY | FREIGHT
+  notes           String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  createdById     String
+  createdBy       User     @relation(fields: [createdById], references: [id])
+
+  quotation  Quotation?
+  rejection  Rejection?
+  shipmentId String? @unique
+  shipment   Shipment? @relation(fields: [shipmentId], references: [id])
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model Quotation {
+  id              String       @id @default(cuid())
+  customerOrderId String       @unique
+  customerOrder   CustomerOrder @relation(fields: [customerOrderId], references: [id], onDelete: Cascade)
+  baseCharge      Float
+  surcharge       Float
+  tax             Float
+  totalCharge     Float
+  transitTime     String       // e.g. "2-4 hari"
+  incoterm        String       // e.g. "DAP", "CIF", "FOB", "EXW"
+  validUntil      DateTime
+  notes           String?
+  status          String       @default("DRAFT") // DRAFT | SENT | RESPONDED | ACCEPTED | EXPIRED
+  sentAt          DateTime?
+  customerResponse String?
+  respondedAt      DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  createdById     String
+  createdBy       User         @relation(fields: [createdById], references: [id])
+}
+
+model Rejection {
+  id              String       @id @default(cuid())
+  customerOrderId String       @unique
+  customerOrder   CustomerOrder @relation(fields: [customerOrderId], references: [id], onDelete: Cascade)
+  reason          String
+  notes           String?
+  rejectedAt      DateTime     @default(now())
+  rejectedById    String
+  rejectedBy      User         @relation(fields: [rejectedById], references: [id])
+}
+
+// =========================================================
+// MANIFEST / SURAT JALAN
+// =========================================================
+
+model Manifest {
+  id             String   @id @default(cuid())
+  manifestNumber String   @unique
+  status         String   @default("CREATED") // CREATED | IN_TRANSIT | COMPLETED | CANCELLED
+  courierName    String
+  courierPhone   String
+  vehicleNumber  String?
+  routeArea      String?
+  notes          String?
+  departureTime  DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  createdById    String
+  createdBy      User     @relation(fields: [createdById], references: [id])
+
+  items ManifestItem[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([courierName])
+  @@index([manifestNumber])
+}
+
+model ManifestItem {
+  id               String   @id @default(cuid())
+  manifestId       String
+  manifest         Manifest @relation(fields: [manifestId], references: [id], onDelete: Cascade)
+  shipmentId       String   @unique
+  shipment         Shipment @relation(fields: [shipmentId], references: [id])
+  deliverySequence Int      @default(0)
+  status           String   @default("PENDING") // PENDING | DELIVERED | FAILED | RETURNED
+  podImage         String?
+  podSignature     String?
+  podNotes         String?
+  podTime          DateTime?
+  returnReason     String?
+  returnNotes      String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([manifestId])
+  @@index([status])
+}
+
+// =========================================================
+// INVOICE
+// =========================================================
+
+model Invoice {
+  id             String   @id @default(cuid())
+  invoiceNumber  String   @unique
+  status         String   @default("DRAFT") // DRAFT | SENT | PAID | CANCELLED
+  customerName   String
+  customerPhone  String
+  customerEmail  String?
+  customerAddress String?
+  invoiceDate    DateTime @default(now())
+  dueDate        DateTime
+  subtotal       Float    @default(0)
+  discount       Float    @default(0)
+  tax            Float    @default(0)
+  totalAmount    Float    @default(0)
+  notes          String?
+  paidAt         DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  createdById    String
+  createdBy      User     @relation(fields: [createdById], references: [id])
+
+  items InvoiceItem[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([invoiceNumber])
+  @@index([customerName])
+}
+
+model InvoiceItem {
+  id             String   @id @default(cuid())
+  invoiceId      String
+  invoice        Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  shipmentId     String?
+  shipment       Shipment? @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+  description    String
+  quantity       Int      @default(1)
+  unitPrice      Float    @default(0)
+  totalPrice     Float    @default(0)
+  createdAt      DateTime @default(now())
+
+  @@index([invoiceId])
+}
+
+// =========================================================
+// AI INTEGRATION
+// =========================================================
+
+// =========================================================
+// APP SETTINGS (SMTP, WhatsApp, Landing Page, etc.)
+// =========================================================
+
+model Setting {
+  id        String   @id @default(cuid())
+  group     String   // "smtp" | "whatsapp" | "landing_page"
+  key       String
+  value     String
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+
+  @@unique([group, key])
+  @@index([group])
+}
+
+// =========================================================
+// CONTACT MESSAGES (landing page)
+// =========================================================
+
+model ContactMessage {
+  id        String   @id @default(cuid())
+  name      String
+  email     String
+  company   String?
+  message   String
+  reply     String?  // balasan dari admin
+  repliedAt DateTime?
+  status    String   @default("NEW") // NEW | READ | REPLIED
+  readAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([status])
+  @@index([createdAt])
+}
+// =========================================================
+// VEHICLES (master data)
+// =========================================================
+
+model Vehicle {
+  id          String   @id @default(cuid())
+  plateNumber String   @unique
+  brand       String   // e.g. Toyota, Mitsubishi
+  type        String   // e.g. Pickup, CDD, CDE, Fuso, Tronton, Wingbox
+  status      String   @default("ACTIVE") // ACTIVE | INACTIVE | MAINTENANCE
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([status])
+  @@index([plateNumber])
+}
+
+model AiPrediction {
+  id        String   @id @default(cuid())
+  model     String   // e.g. "eta-v1", "anomaly-v1"
+  type      String   // ETA | ANOMALY | ROUTE_OPT
+  input     String   // JSON
+  output    String   // JSON
+  confidence Float?
+  createdAt DateTime @default(now())
+
+  @@index([type])
+  @@index([createdAt])
+}
+
+// =========================================================
+// MASTER DATA — Service & Cargo Types
+// =========================================================
+
+model ServiceType {
+  id          String   @id @default(cuid())
+  code        String   @unique  // e.g. "REGULAR", "EXPRESS"
+  name        String              // e.g. "Regular", "Express"
+  description String?
+  baseRate    Float    @default(0) // tarif per kg
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model CargoType {
+  id          String   @id @default(cuid())
+  code        String   @unique  // e.g. "GENERAL", "FRAGILE"
+  name        String              // e.g. "General", "Fragile"
+  description String?
+  surcharge   Float    @default(0) // persentase tambahan
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
